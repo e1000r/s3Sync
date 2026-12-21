@@ -7,11 +7,81 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
+
+func newClient(prefix string) (*minio.Client, string) {
+	bucket := os.Getenv(prefix + "_BUCKET")
+	endpoint := os.Getenv(prefix + "_ENDPOINT")
+	accessKey := os.Getenv(prefix + "_ACCESS_KEY")
+	secretKey := os.Getenv(prefix + "_SECRET_KEY")
+	if bucket == "" || endpoint == "" || accessKey == "" || secretKey == "" {
+		log.Fatalf("❌ Missing required %s_* environment variables", prefix)
+	}
+
+	client, err := minio.New(endpoint, &minio.Options{
+		Creds:  credentials.NewStaticV4(accessKey, secretKey, ""),
+		Region: os.Getenv(prefix + "_REGION"),
+		Secure: os.Getenv(prefix+"_USE_SSL") != "false",
+	})
+	if err != nil {
+		log.Fatalf("❌ Failed to create %s MinIO client: %v", prefix, err)
+	}
+	return client, bucket
+}
+
+// Lists the whole bucket. A partial listing is an error: it would hide objects.
+func listObjects(ctx context.Context, client *minio.Client, bucket string) (map[string]minio.ObjectInfo, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	objects := map[string]minio.ObjectInfo{}
+	for object := range client.ListObjects(ctx, bucket, minio.ListObjectsOptions{Recursive: true}) {
+		if object.Err != nil {
+			return nil, object.Err
+		}
+		objects[object.Key] = object
+	}
+	return objects, nil
+}
+
+func copyObject(ctx context.Context, remote, local *minio.Client, remoteBucket, localBucket string, object minio.ObjectInfo) error {
+	body, err := remote.GetObject(ctx, remoteBucket, object.Key, minio.GetObjectOptions{})
+	if err != nil {
+		return fmt.Errorf("download: %w", err)
+	}
+	defer body.Close()
+
+	// Read directly, without body.Stat(): that is a HEAD, which Cloudflare breaks.
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return fmt.Errorf("download: %w", err)
+	}
+	if int64(len(data)) != object.Size {
+		return fmt.Errorf("download: got %d bytes, expected %d", len(data), object.Size)
+	}
+	if _, err := local.PutObject(ctx, localBucket, object.Key, bytes.NewReader(data), object.Size, minio.PutObjectOptions{}); err != nil {
+		return fmt.Errorf("upload: %w", err)
+	}
+	return nil
+}
+
+// The ETag is the content MD5, except for multipart uploads ("...-N"), where the
+// two sides may differ for the same content: then the date decides.
+func isUpToDate(remote, local minio.ObjectInfo) bool {
+	if remote.Size != local.Size {
+		return false
+	}
+	if remote.ETag == local.ETag {
+		return true
+	}
+	multipart := strings.Contains(remote.ETag, "-") || strings.Contains(local.ETag, "-")
+	return multipart && !remote.LastModified.After(local.LastModified)
+}
 
 func main() {
 	if err := godotenv.Load("/app/.env"); err != nil {
@@ -19,91 +89,40 @@ func main() {
 	}
 
 	ctx := context.Background()
+	remoteClient, remoteBucket := newClient("REMOTE")
+	localClient, localBucket := newClient("LOCAL")
 
-	// Load environment variables
-	remoteBucket := os.Getenv("REMOTE_BUCKET")
-	remoteRegion := os.Getenv("REMOTE_REGION")
-	remoteAccessKey := os.Getenv("REMOTE_ACCESS_KEY")
-	remoteSecretKey := os.Getenv("REMOTE_SECRET_KEY")
-	remoteEndpoint := os.Getenv("REMOTE_ENDPOINT")
-	remoteUseSSL := os.Getenv("REMOTE_USE_SSL") != "false"
-
-	localBucket := os.Getenv("LOCAL_BUCKET")
-	localRegion := os.Getenv("LOCAL_REGION")
-	localAccessKey := os.Getenv("LOCAL_ACCESS_KEY")
-	localSecretKey := os.Getenv("LOCAL_SECRET_KEY")
-	localEndpoint := os.Getenv("LOCAL_ENDPOINT")
-	localUseSSL := os.Getenv("LOCAL_USE_SSL") != "false"
-
-	// Validate required env vars
-	if remoteBucket == "" || localBucket == "" || remoteAccessKey == "" || remoteSecretKey == "" ||
-		localAccessKey == "" || localSecretKey == "" || localEndpoint == "" || remoteEndpoint == "" {
-		log.Fatal("Missing required environment variables")
-	}
-
-	// Initialize remote MinIO client
-	remoteClient, err := minio.New(remoteEndpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(remoteAccessKey, remoteSecretKey, ""),
-		Region: remoteRegion,
-		Secure: remoteUseSSL,
-	})
+	// Compare the two listings instead of asking for each object: behind
+	// Cloudflare the per-object check (HEAD) can fail, and everything was
+	// downloaded again every day.
+	remoteObjects, err := listObjects(ctx, remoteClient, remoteBucket)
 	if err != nil {
-		log.Fatalf("Failed to create remote MinIO client: %v", err)
+		log.Fatalf("❌ Failed to list remote bucket: %v", err)
 	}
-
-	// Initialize local MinIO client
-	localClient, err := minio.New(localEndpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(localAccessKey, localSecretKey, ""),
-		Region: localRegion,
-		Secure: localUseSSL,
-	})
+	localObjects, err := listObjects(ctx, localClient, localBucket)
 	if err != nil {
-		log.Fatalf("Failed to create local MinIO client: %v", err)
+		log.Fatalf("❌ Failed to list local bucket: %v", err)
 	}
 
-	// List remote objects
-	objectCh := remoteClient.ListObjects(ctx, remoteBucket, minio.ListObjectsOptions{
-		Recursive: true,
-	})
-
-	for object := range objectCh {
-		if object.Err != nil {
-			log.Printf("Failed to list object: %v", object.Err)
+	copied, upToDate, failed := 0, 0, 0
+	for key, object := range remoteObjects {
+		existing, exists := localObjects[key]
+		if exists && isUpToDate(object, existing) {
+			upToDate++
 			continue
 		}
-
-		key := object.Key
-		fmt.Printf("Syncing: %s\n", key)
-
-		// Check if object already exists in local bucket
-		_, err := localClient.StatObject(ctx, localBucket, key, minio.StatObjectOptions{})
-		if err == nil {
-			fmt.Printf("Already exists locally: %s\n", key)
+		if err := copyObject(ctx, remoteClient, localClient, remoteBucket, localBucket, object); err != nil {
+			log.Printf("❌ Failed to sync %s: %v", key, err)
+			failed++
 			continue
 		}
+		log.Printf("Synced: %s", key)
+		copied++
+	}
 
-		// Download object from remote
-		remoteObj, err := remoteClient.GetObject(ctx, remoteBucket, key, minio.GetObjectOptions{})
-		if err != nil {
-			log.Printf("Failed to get remote object %s: %v", key, err)
-			continue
-		}
-		defer remoteObj.Close()
-
-		buf := new(bytes.Buffer)
-		_, err = io.Copy(buf, remoteObj)
-		if err != nil {
-			log.Printf("Failed to read remote object body: %v", err)
-			continue
-		}
-
-		// Upload to local
-		_, err = localClient.PutObject(ctx, localBucket, key, bytes.NewReader(buf.Bytes()), int64(buf.Len()), minio.PutObjectOptions{})
-		if err != nil {
-			log.Printf("Failed to upload to local bucket: %v", err)
-			continue
-		}
-
-		fmt.Printf("Successfully synced: %s\n", key)
+	// Nothing is ever deleted from the local bucket.
+	log.Printf("Done: %d copied, %d up to date, %d failed", copied, upToDate, failed)
+	if failed > 0 {
+		os.Exit(1)
 	}
 }
