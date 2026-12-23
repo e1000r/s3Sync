@@ -27,3 +27,10 @@ docker compose up -d --build
 
 # Run now
 docker exec s3sync /app/s3sync_minio
+
+# Failure alert
+Set KUMA_PUSH_URL in .env to an Uptime Kuma push monitor URL (without the query string).
+Every run sends status=up with the summary, or status=down with the error. Configure the
+monitor with a heartbeat interval longer than a day (for example 90000 seconds), so Kuma
+also alerts when the sync does not run at all. Rebuild after changing .env.
+
